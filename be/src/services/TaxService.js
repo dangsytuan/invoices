@@ -309,115 +309,144 @@ class TaxService {
   }
 
   /**
-   * Lấy TOÀN BỘ hóa đơn mua vào (Tự động lặp qua tất cả các trang)
-   */
-  async getPurchaseInvoices(fromDate = null, toDate = null, size = 15, sort = 'tdlap:desc') {
-    try {
-      // Hàm phụ trợ để chuyển đổi đầu vào (Date object hoặc chuỗi ngày) thành định dạng mong muốn
-      const formatCustomDate = (inputDate, isEndDay = false) => {
-        const date = inputDate ? new Date(inputDate) : new Date();
-        
-        // Đặt giờ, phút, giây, mili-giây tùy theo là ngày bắt đầu hay kết thúc
-        if (isEndDay) {
-          date.setHours(23, 59, 59, 999);
-        } else {
-          date.setHours(0, 0, 0, 0);
-        }
+ * Lấy TOÀN BỘ hóa đơn mua vào (Tự động lặp qua tất cả các trang + retry khi timeout)
+ */
+async getPurchaseInvoices(fromDate = null, toDate = null, size = 15, sort = 'tdlap:desc', maxRetries = 3) {
+  const formatCustomDate = (inputDate, isEndDay = false) => {
+    const date = inputDate ? new Date(inputDate) : new Date();
 
-        const day = String(date.getDate()).padStart(2, '0');
-        const month = String(date.getMonth() + 1).padStart(2, '0');
-        const year = date.getFullYear();
-        const hours = String(date.getHours()).padStart(2, '0');
-        const minutes = String(date.getMinutes()).padStart(2, '0');
-        const seconds = String(date.getSeconds()).padStart(2, '0');
+    if (isEndDay) {
+      date.setHours(23, 59, 59, 999);
+    } else {
+      date.setHours(0, 0, 0, 0);
+    }
 
-        return `${day}/${month}/${year}T${hours}:${minutes}:${seconds}`;
-      };
+    const day = String(date.getDate()).padStart(2, '0');
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const year = date.getFullYear();
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    const seconds = String(date.getSeconds()).padStart(2, '0');
 
-      // Xử lý ngày kết thúc (mặc định là cuối ngày hiện tại nếu không truyền)
-      if (!toDate) {
-        toDate = formatCustomDate(null, true);
-      } else {
-        toDate = formatCustomDate(toDate, true);
-      }
+    return `${day}/${month}/${year}T${hours}:${minutes}:${seconds}`;
+  };
 
-      // Xử lý ngày bắt đầu (mặc định lùi lại 1 tháng, lấy đầu ngày nếu không truyền)
-      if (!fromDate) {
-        const pastDate = new Date();
-        pastDate.setMonth(pastDate.getMonth() - 1);
-        fromDate = formatCustomDate(pastDate, false);
-      } else {
-        fromDate = formatCustomDate(fromDate, false);
-      }
+  const formattedToDate = formatCustomDate(toDate, true);
+  const formattedFromDate = (() => {
+    if (!fromDate) {
+      const pastDate = new Date();
+      pastDate.setMonth(pastDate.getMonth() - 1);
+      return formatCustomDate(pastDate, false);
+    }
+    return formatCustomDate(fromDate, false);
+  })();
 
-      const searchQuery = `tdlap=ge=${fromDate};tdlap=le=${toDate};ttxly==5`;
-      console.log(`Đang tải toàn bộ hóa đơn mua vào từ ${fromDate} đến ${toDate}...`);
+  const searchQuery = `tdlap=ge=${formattedFromDate};tdlap=le=${formattedToDate};ttxly==5`;
+  console.log(`Đang tải toàn bộ hóa đơn mua vào từ ${formattedFromDate} đến ${formattedToDate}...`);
 
-      let allDatas = [];
-      let currentState = null;
-      let hasMore = true;
-      let page = 1;
+  const allDatas = [];
+  let currentState = null;
+  let hasMore = true;
+  let page = 1;
 
-      while (hasMore) {
-        const params = { sort, size, search: searchQuery };
-        if (currentState) params.state = currentState;
+  const fetchPageWithRetry = async (params) => {
+    let lastError;
 
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
         const response = await this.client.get('/api/query/invoices/purchase', {
-          params: params,
+          params,
           headers: {
             'action': 'Tìm kiếm (hóa đơn mua vào)',
             'accept-language': 'vi',
             'request-id': uuidv4(),
             'end-point': '/tra-cuu/tra-cuu-hoa-don',
             'referer': 'https://hoadondientu.gdt.gov.vn/tra-cuu/tra-cuu-hoa-don',
-            'Cookie': `JSESSIONID=09A89179FF295CB1A22834B47F637E85; jwt=${this.token}`
+            'Cookie': this.cookieHeader || `jwt=${this.token}`
           }
         });
 
         if (response.status === 401) {
-          console.log('Lỗi xác thực tài khoản');
-          return {
-            success: false,
-            code: 401,
-            message: 'Lỗi xác thực tài khoản'
-          };
+          return { authError: true };
         }
 
-        const result = response.data;
-        if (result && result.datas && result.datas.length > 0) {
-          allDatas.push(...result.datas);
-          console.log(`-> Tải trang ${page}: thu về ${result.datas.length} hóa đơn. (Đã lấy: ${allDatas.length}/${result.total})`);
+        return { data: response.data };
+      } catch (err) {
+        lastError = err;
+        const status = err.response?.status;
 
-          // 🛑 Nghỉ 1.5 giây giữa các trang để chống lỗi 429
-          await this.sleep(1500);
+        // Không retry nếu lỗi xác thực 401 hoặc lỗi client 400/403
+        if (status === 401 || status === 400 || status === 403) {
+          throw err;
+        }
 
-          if (result.state && allDatas.length < result.total) {
-            currentState = result.state;
-            page++;
-          } else {
-            hasMore = false;
-          }
+        console.warn(
+          `⚠️ Trang ${page} gặp lỗi (lần thử ${attempt}/${maxRetries}):`,
+          err.response?.data?.message || err.message
+        );
+
+        if (attempt < maxRetries) {
+          await this.sleep(3000 * attempt);
+        }
+      }
+    }
+
+    throw lastError;
+  };
+
+  try {
+    while (hasMore) {
+      const params = { sort, size, search: searchQuery };
+      if (currentState) params.state = currentState;
+
+      const pageResult = await fetchPageWithRetry(params);
+
+      if (pageResult.authError) {
+        console.log('Lỗi xác thực tài khoản');
+        return {
+          success: false,
+          code: 401,
+          message: 'Lỗi xác thực tài khoản',
+          data: allDatas
+        };
+      }
+
+      const result = pageResult.data;
+      if (result && Array.isArray(result.datas) && result.datas.length > 0) {
+        allDatas.push(...result.datas);
+        console.log(`-> Tải trang ${page}: thu về ${result.datas.length} hóa đơn. (Đã lấy: ${allDatas.length}/${result.total})`);
+
+        await this.sleep(3500);
+
+        if (result.state && allDatas.length < result.total) {
+          currentState = result.state;
+          page++;
         } else {
           hasMore = false;
         }
+      } else {
+        hasMore = false;
       }
-
-      console.log(`🎉 Đã lấy xong toàn bộ ${allDatas.length} hóa đơn mua vào!`);
-      return {
-        success: true,
-        code: 1,
-        message: 'Thành công',
-        data: allDatas
-      };
-    } catch (error) {
-      console.error('Lỗi khi tải toàn bộ hóa đơn mua vào:', error.response?.data || error.message);
-      return {
-        success: false,
-        code: 500,
-        message: error.message
-      };
     }
+
+    console.log(`🎉 Đã lấy xong toàn bộ ${allDatas.length} hóa đơn mua vào!`);
+    return {
+      success: true,
+      code: 1,
+      message: 'Thành công',
+      data: allDatas
+    };
+  } catch (error) {
+    const errDetail = error.response?.data || error.message;
+    console.error('Lỗi khi tải toàn bộ hóa đơn mua vào:', errDetail);
+    return {
+      success: false,
+      code: error.response?.status || 500,
+      message: error.response?.data?.message || error.message,
+      data: allDatas // Giữ lại dữ liệu đã lấy được trước khi lỗi
+    };
   }
+}
 
   /**
    * Lấy TOÀN BỘ hóa đơn máy tính tiền (Dùng this.client.get trực tiếp, lấy Captcha mới cho mỗi trang)

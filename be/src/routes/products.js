@@ -18,10 +18,24 @@ router.get('/stats', async (req, res) => {
     if (search && search.trim() !== '') {
       const keywords = search.trim().split(/\s+/);
       where.AND = keywords.map(keyword => ({
-        name: {
-          contains: keyword,
-          mode: 'insensitive'
-        }
+        OR: [
+          {
+            name: {
+              contains: keyword,
+              mode: 'insensitive'
+            }
+          },
+          {
+            aliases: {
+              some: {
+                name: {
+                  contains: keyword,
+                  mode: 'insensitive'
+                }
+              }
+            }
+          }
+        ]
       }));
     }
 
@@ -33,7 +47,7 @@ router.get('/stats', async (req, res) => {
     }
 
     const aggregateResult = await prisma.product.aggregate({
-      where, 
+      where,
       _sum: {
         totalImported: true,
         totalExported: true,
@@ -77,10 +91,24 @@ router.get('/list', async (req, res) => {
     if (search && search.trim() !== '') {
       const keywords = search.trim().split(/\s+/);
       where.AND = keywords.map(keyword => ({
-        name: {
-          contains: keyword,
-          mode: 'insensitive'
-        }
+        OR: [
+          {
+            name: {
+              contains: keyword,
+              mode: 'insensitive'
+            }
+          },
+          {
+            aliases: {
+              some: {
+                name: {
+                  contains: keyword,
+                  mode: 'insensitive'
+                }
+              }
+            }
+          }
+        ]
       }));
     }
 

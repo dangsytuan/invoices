@@ -32,19 +32,19 @@ async function getInvoiceByDetails({ nbmst, khmshdon, khhdon, shdon }) {
 }
 
 async function updateNewVoice(data, type, isSco = false) {
-  data.forEach(async detailData =>{
+  for (const detailData of data) {
     console.log(`Đang xử lý hoá đơn: ${detailData.shdon}`);
     const existing = await prisma.invoice.findFirst({
-              where: {
-                nbmst: detailData.nbmst,
-                khhdon: detailData.khhdon,
-                shdon: Number(detailData.shdon),
-                khmshdon: Number(detailData.khmshdon)
-              }
+      where: {
+        nbmst: detailData.nbmst,
+        khhdon: detailData.khhdon,
+        shdon: Number(detailData.shdon),
+        khmshdon: Number(detailData.khmshdon)
+      }
     });
-    if(existing){
+    if (existing) {
       console.log(`+ hoá đơn đã tồn tại: ${existing.shdon}`);
-      return;
+      continue; // Đổi từ return sang continue để tiếp tục vòng lặp cho hóa đơn tiếp theo
     }
 
     let detailType = 'sold';
@@ -55,79 +55,107 @@ async function updateNewVoice(data, type, isSco = false) {
     await taxService.sleep(10000);
 
     const detail = await taxService.getInvoiceDetail(detailData.nbmst, detailData.khhdon, detailData.shdon, detailData.khmshdon, detailType);
-    
 
     const invoicePayload = {
-              type: type === 'sold' ? 'OUTBOUND' : 'INBOUND',
-              isSco: isSco,
-              nbmst: detailData.nbmst || '',
-              nbten: detailData.nbten || '',
-              nbdchi: detailData.nbdchi || '',
-              nbsdthoai: detailData.nbsdthoai || '',
-              nmmst: detailData.nmmst || '',
-              nmten: detailData.nmten || '',
-              nmdchi: detailData.nmdchi || '',
-              nmsdthoai: detailData.nmsdthoai || '',
-              khmshdon: Number(detailData.khmshdon) || 1,
-              khhdon: detailData.khhdon || '',
-              shdon: Number(detailData.shdon) || 0,
-              hdon: detailData.hdon || '01',
-              thdon: detailData.thdon || 'Hóa đơn giá trị gia tăng',
-              tthai: Number(detailData.tthai) || 1,
-              cqt: detailData.cqt,
-              hsgcma: detailData.hsgcma,
-              mhdon: detailData.mhdon,
-              ncma: detailData.ncma ? new Date(detailData.ncma) : null,
-              nky: detailData.nky ? new Date(detailData.nky) : null,
-              tdlap: detailData.tdlap ? new Date(detailData.tdlap) : new Date(),
-              dvtte: detailData.dvtte || 'VND',
-              tgtcthue: Number(detailData.tgtcthue) || 0,
-              tgtthue: Number(detailData.tgtthue) || 0,
-              tgtttbso: Number(detailData.tgtttbso) || 0,
-              tgtttbchu: detailData.tgtttbchu,
-              thtttoan: detailData.thtttoan
+      type: type === 'sold' ? 'OUTBOUND' : 'INBOUND',
+      isSco: isSco,
+      nbmst: detailData.nbmst || '',
+      nbten: detailData.nbten || '',
+      nbdchi: detailData.nbdchi || '',
+      nbsdthoai: detailData.nbsdthoai || '',
+      nmmst: detailData.nmmst || '',
+      nmten: detailData.nmten || '',
+      nmdchi: detailData.nmdchi || '',
+      nmsdthoai: detailData.nmsdthoai || '',
+      khmshdon: Number(detailData.khmshdon) || 1,
+      khhdon: detailData.khhdon || '',
+      shdon: Number(detailData.shdon) || 0,
+      hdon: detailData.hdon || '01',
+      thdon: detailData.thdon || 'Hóa đơn giá trị gia tăng',
+      tthai: Number(detailData.tthai) || 1,
+      cqt: detailData.cqt,
+      hsgcma: detailData.hsgcma,
+      mhdon: detailData.mhdon,
+      ncma: detailData.ncma ? new Date(detailData.ncma) : null,
+      nky: detailData.nky ? new Date(detailData.nky) : null,
+      tdlap: detailData.tdlap ? new Date(detailData.tdlap) : new Date(),
+      dvtte: detailData.dvtte || 'VND',
+      tgtcthue: Number(detailData.tgtcthue) || 0,
+      tgtthue: Number(detailData.tgtthue) || 0,
+      tgtttbso: Number(detailData.tgtttbso) || 0,
+      tgtttbchu: detailData.tgtttbchu,
+      thtttoan: detailData.thtttoan
     };
 
     const createNew = await prisma.invoice.create({
-        data: invoicePayload
+      data: invoicePayload
     });
 
     console.log(`+ đã tạo mới: ${createNew.shdon} type: ${type} isSco: ${isSco}`);
     console.log(`+ thêm sản phẩm cho: ${createNew.id}`);
 
-    // Lưu danh sách sản phẩm chi tiết (InvoiceDetail)
+    // Lưu danh sách sản phẩm chi tiết (InvoiceDetail) và kiểm tra/tạo mới trong bảng Product
     if (detail.hdhhdvu && Array.isArray(detail.hdhhdvu)) {
-              for (const item of detail.hdhhdvu) {
-              
-                await prisma.invoiceDetail.create({
-                  data: {
-                    invoiceId: createNew.id,
-                    stt: Number(item.stt) || 1,
-                    ten: item.ten || 'Hàng hóa không tên',
-                    dvtinh: item.dvtinh,
-                    sluong: Number(item.sluong) || 0,
-                    dgia: Number(item.dgia) || 0,
-                    thtien: Number(item.thtien) || 0,
-                    tsuat: Number(item.tsuat) || 0,
-                    ltsuat: item.ltsuat || String(item.tsuat),
-                    stckhau: Number(item.stckhau) || 0
-                  }
-                });
-              
-              console.log(`+ cập nhật sản phẩm: ${item.ten}`);
+      for (const item of detail.hdhhdvu) {
+        const productName = (item.ten || 'Hàng hóa không tên').trim();
+        const unitVal = item.dvtinh || null;
+        const txType = invoicePayload.type; // 'INBOUND' hoặc 'OUTBOUND'
+
+        // 1. Kiểm tra xem sản phẩm đã tồn tại trong bảng Product chưa (không phân biệt hoa thường)
+        let product = await prisma.product.findFirst({
+          where: {
+            name: {
+              equals: productName,
+              mode: 'insensitive'
+            }
+          }
+        });
+
+        // 2. Nếu chưa có, tiến hành tạo mới (giữ logic giống BuildProduct: chỉ tạo khi là hóa đơn mua vào INBOUND)
+        if (!product) {
+          if (txType === 'INBOUND') {
+            product = await prisma.product.create({
+              data: {
+                name: productName,
+                unit: unitVal,
+                stockBalance: 0,
+                totalImported: 0,
+                totalExported: 0
               }
+            });
+            console.log(`+ Đã tự động tạo sản phẩm mới trong Product: ${productName}`);
+          }
+        }
+
+        // 3. Tạo chi tiết hóa đơn (InvoiceDetail)
+        await prisma.invoiceDetail.create({
+          data: {
+            invoiceId: createNew.id,
+            stt: Number(item.stt) || 1,
+            ten: productName,
+            dvtinh: unitVal,
+            sluong: Number(item.sluong) || 0,
+            dgia: Number(item.dgia) || 0,
+            thtien: Number(item.thtien) || 0,
+            tsuat: Number(item.tsuat) || 0,
+            ltsuat: item.ltsuat || String(item.tsuat),
+            stckhau: Number(item.stckhau) || 0
+          }
+        });
+
+        console.log(`+ cập nhật sản phẩm chi tiết: ${item.ten}`);
+      }
     }
 
-    
-
-  });
+    await addProductToStockByInvoiceId(createNew.id);
+  }
 }
 
 async function getNewInvoices() {
   const now = new Date();
 
   const fromDay = new Date();
-  fromDay.setDate(now.getDate() - 10);
+  fromDay.setDate(now.getDate() - 30);
 
   const toDay = new Date(now);
 
@@ -1021,6 +1049,242 @@ async function debugBundleExports() {
   console.log(`========================================`);
 }
 
+async function addProductToStockByInvoiceId(invoiceId) {
+  try {
+    // 1. Lấy thông tin hóa đơn kèm theo chi tiết
+    const invoice = await prisma.invoice.findUnique({
+      where: { id: invoiceId },
+      include: {
+        details: true
+      },
+    });
+
+    if (!invoice) {
+      throw new Error(`Không tìm thấy hóa đơn với ID: ${invoiceId}`);
+    }
+
+    const products = invoice?.details;
+
+    for (const detail of products) {
+      // 2. Kiểm tra xem StockTransaction cho sản phẩm này trong hóa đơn đã tồn tại chưa
+      const trans = await prisma.stockTransaction.findFirst({
+        where: {
+          invoiceId: invoiceId,
+          productName: detail.ten,
+          quantity: detail.sluong,
+          unitPrice: detail.dgia
+        }
+      });
+
+      if (trans) {
+        continue; // Đã tồn tại thì bỏ qua
+      }
+
+      // 3. Xử lý tìm kiếm productId dựa trên Product hoặc ProductAlias
+      const rawName = detail.ten.trim();
+      let matchedProductId = null;
+
+      // Bước A: Tìm khớp chính xác với tên chuẩn trong bảng Product
+      const product = await prisma.product.findFirst({
+        where: {
+          name: {
+            equals: rawName,
+            mode: 'insensitive' // Không phân biệt hoa/thường (hỗ trợ PostgreSQL, MySQL tùy cấu hình)
+          }
+        },
+        select: { id: true }
+      });
+
+      if (product) {
+        matchedProductId = product.id;
+      } else {
+        // Bước B: Nếu không thấy, tìm trong bảng ProductAlias (tên khác từ nhà cung cấp)
+        const alias = await prisma.productAlias.findFirst({
+          where: {
+            name: {
+              equals: rawName,
+              mode: 'insensitive'
+            }
+          },
+          select: { productId: true }
+        });
+
+        if (alias) {
+          matchedProductId = alias.productId;
+        }
+      }
+
+      // 4. Tạo mới StockTransaction với productId đã dò được (hoặc null nếu chưa map được)
+      await prisma.stockTransaction.create({
+        data: {
+          invoiceId: invoice.id,
+          productId: matchedProductId, // Gán id tìm được từ Product hoặc ProductAlias
+          type: invoice.type,
+          productName: detail.ten,
+          unit: detail.dvtinh,
+          quantity: detail.sluong,
+          unitPrice: detail.dgia,
+          totalAmount: detail.thtien,
+          transactionDate: invoice.tdlap
+        }
+      });
+
+      const linkStatus = matchedProductId ? `(Đã liên kết Product: ${matchedProductId})` : `(Chưa map được sản phẩm)`;
+      console.log(`+ Added product to stock: ${detail.ten} ${linkStatus}`);
+    }
+
+    console.log("Đồng bộ kho hoàn tất cho hóa đơn:", invoiceId);
+  } catch (error) {
+    console.error("Lỗi khi đồng bộ chi tiết hóa đơn vào kho:", error);
+    throw error;
+  }
+}
+
+/**
+ * Quét toàn bộ các hóa đơn, kiểm tra và đồng bộ các sản phẩm chưa có trong StockTransaction
+ */
+async function syncAllUnsyncedInvoices() {
+  console.log('Bắt đầu quá trình quét và đồng bộ hóa đơn vào kho...');
+
+  try {
+    // 1. Lấy tất cả các hóa đơn kèm theo chi tiết và danh sách giao dịch kho hiện tại
+    const invoices = await prisma.invoice.findMany({
+      include: {
+        details: true,
+        stockTransactions: true,
+      },
+    });
+
+    let totalSyncedInvoices = 0;
+
+    for (const invoice of invoices) {
+      // 2. Kiểm tra xem hóa đơn này có dòng detail nào chưa nằm trong stockTransactions hay không
+      // Dựa trên so sánh tên hàng, số lượng và đơn giá
+      const hasUnsyncedDetails = invoice.details.some(detail => {
+        const isSynced = invoice.stockTransactions.some(tx => 
+          tx.productName === detail.ten && 
+          tx.quantity === detail.sluong && 
+          tx.unitPrice === detail.dgia
+        );
+        return !isSynced; // Nếu có ít nhất 1 dòng chưa được đồng bộ
+      });
+
+      // 3. Nếu có sản phẩm chưa đồng bộ, gọi lại hàm getInvoiceDetailById để xử lý
+      if (hasUnsyncedDetails) {
+        console.log(`\n--- Đang xử lý hóa đơn ID: ${invoice.id} (Ký hiệu: ${invoice.khhdon}, Số: ${invoice.shdon}) ---`);
+        await addProductToStockByInvoiceId(invoice.id);
+        totalSyncedInvoices++;
+      }
+    }
+
+    console.log(`\n🎉 Hoàn tất quét toàn bộ hệ thống! Đã đồng bộ cho ${totalSyncedInvoices} hóa đơn cần cập nhật.`);
+  } catch (error) {
+    console.error('Lỗi trong quá trình đồng bộ hàng loạt hóa đơn:', error);
+  }
+}
+
+/**
+ * Xử lý các giao dịch kho INBOUND chưa liên kết mã:
+ * - Kiểm tra trong Product hoặc ProductAlias.
+ * - Nếu có -> Cập nhật productId tương ứng.
+ * - Nếu chưa -> Tạo mới sản phẩm vào Product rồi cập nhật productId.
+ */
+async function processInboundUnlinkedStockTransactions() {
+  console.log('Bắt đầu xử lý các giao dịch kho INBOUND chưa liên kết mã...');
+
+  try {
+    // 1. Chỉ lấy các giao dịch kho có type là INBOUND và chưa có productId
+    const inboundUnlinkedTransactions = await prisma.stockTransaction.findMany({
+      where: {
+        type: 'INBOUND',
+        productId: null
+      },
+      select: {
+        id: true,
+        productName: true,
+        unit: true
+      }
+    });
+
+    if (inboundUnlinkedTransactions.length === 0) {
+      console.log('Không có giao dịch kho INBOUND nào cần liên kết hoặc tạo mới.');
+      return;
+    }
+
+    console.log(`Tìm thấy ${inboundUnlinkedTransactions.length} giao dịch INBOUND chưa có mã sản phẩm.`);
+
+    let linkedCount = 0;
+    let createdCount = 0;
+
+    for (const tx of inboundUnlinkedTransactions) {
+      const rawName = tx.productName.trim();
+      if (!rawName) continue;
+
+      let matchedProductId = null;
+
+      // Bước A: Thử tìm khớp chính xác với tên trong bảng Product
+      const product = await prisma.product.findFirst({
+        where: {
+          name: {
+            equals: rawName,
+            mode: 'insensitive' // Không phân biệt hoa/thường
+          }
+        },
+        select: { id: true }
+      });
+
+      if (product) {
+        matchedProductId = product.id;
+      } else {
+        // Bước B: Nếu không thấy ở Product, tìm trong bảng ProductAlias
+        const alias = await prisma.productAlias.findFirst({
+          where: {
+            name: {
+              equals: rawName,
+              mode: 'insensitive'
+            }
+          },
+          select: { productId: true }
+        });
+
+        if (alias) {
+          matchedProductId = alias.productId;
+        }
+      }
+
+      // Bước C: Nếu vẫn không tìm thấy ở cả Product và ProductAlias -> Tiến hành tạo mới vào bảng Product
+      if (!matchedProductId) {
+        const newProduct = await prisma.product.create({
+          data: {
+            name: rawName,
+            unit: tx.unit || null, // Lấy đơn vị từ giao dịch kho (nếu có)
+          }
+        });
+        
+        matchedProductId = newProduct.id;
+        console.log(`+ [Tạo mới] Sản phẩm: "${rawName}" (ID: ${matchedProductId})`);
+        createdCount++;
+      } else {
+        console.log(`✓ [Đã khớp] Sản phẩm: "${rawName}" (ID: ${matchedProductId})`);
+        linkedCount++;
+      }
+
+      // Bước D: Cập nhật `productId` cho giao dịch kho
+      await prisma.stockTransaction.update({
+        where: { id: tx.id },
+        data: { productId: matchedProductId }
+      });
+    }
+
+    console.log(`\n🎉 Hoàn tất! Đã xử lý ${inboundUnlinkedTransactions.length} giao dịch INBOUND:`);
+    console.log(`   - Khớp sẵn có (Product/Alias): ${linkedCount}`);
+    console.log(`   - Tạo mới sản phẩm: ${createdCount}`);
+
+  } catch (error) {
+    console.error('Lỗi trong quá trình xử lý giao dịch INBOUND chưa liên kết:', error);
+    throw error;
+  }
+}
 
 
 (async () => {
@@ -1040,12 +1304,21 @@ async function debugBundleExports() {
 
     // await inventory();
 
-    await mergeProducts('fa066946-e67a-4224-b043-dc5b4e10b9fc', [
-      'a9a73406-a04d-4150-9096-0535019c288d',
+    // await getNewInvoices();
+    // await inventory();
+/*
+    await mergeProducts('97a02583-7dd0-46c4-9707-12d82d4de526', [
+      '6467809c-44d4-46d7-a513-4f36661259d1',
     ]);
-
+*/
 
     // await debugBundleExports();
+
+    // await addProductToStockByInvoiceId('63e866aa-3cba-4b23-ace7-04af6857af9c');
+
+    // await syncAllUnsyncedInvoices();
+
+    // await processInboundUnlinkedStockTransactions();
 
 
   } catch (error) {
