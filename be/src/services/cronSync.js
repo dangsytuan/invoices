@@ -1,226 +1,722 @@
 const cron = require('node-cron');
-const axios = require('axios');
-const qs = require('qs');
-const { v4: uuidv4 } = require('uuid');
 const { PrismaClient } = require('@prisma/client');
+const TaxService = require('./TaxService');
+
 const prisma = new PrismaClient();
+const taxService = new TaxService();
+
+// 6 trạng thái hóa đơn
+const INVOICE_STATUS = {
+  NEW: 1,           // 1 - Hoá đơn mới
+  REPLACED_BY: 2,   // 2 - Hoá đơn thay thế
+  ADJUSTED_BY: 3,   // 3 - Hoá đơn điều chỉnh
+  BEEN_REPLACED: 4, // 4 - Hoá đơn đã bị thay thế
+  BEEN_ADJUSTED: 5, // 5 - Hoá đơn đã bị điều chỉnh
+  CANCELLED: 6,     // 6 - Hoá đơn đã bị huỷ
+};
+
+const STATUS_LABELS = {
+  1: '1 - Hoá đơn mới',
+  2: '2 - Hoá đơn thay thế',
+  3: '3 - Hoá đơn điều chỉnh',
+  4: '4 - Hoá đơn đã bị thay thế',
+  5: '5 - Hoá đơn đã bị điều chỉnh',
+  6: '6 - Hoá đơn đã bị huỷ',
+};
+
+// Trạng thái có hiệu lực tính tồn kho: 1 (Mới), 2 (Thay thế), 3 (Điều chỉnh)
+const ACTIVE_STOCK_TTHAI = [
+  INVOICE_STATUS.NEW,
+  INVOICE_STATUS.REPLACED_BY,
+  INVOICE_STATUS.ADJUSTED_BY,
+];
+
+const TIMEZONE = 'Asia/Ho_Chi_Minh';
+let isJobRunning = false;
+
+function formatVnTime(date = new Date()) {
+  return date.toLocaleString('vi-VN', {
+    timeZone: TIMEZONE,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function statusLabel(code) {
+  return STATUS_LABELS[code] || `Trạng thái ${code}`;
+}
+
+function normalizeText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function toNumber(val, fallback = 0) {
+  const num = Number(val);
+  return Number.isNaN(num) ? fallback : num;
+}
 
 /**
- * Hàm service cốt lõi thực hiện kéo và đồng bộ hóa đơn từ GDT vào Database
- * @param {'purchase' | 'sold'} type - Loại hóa đơn ('purchase': mua vào, 'sold': bán ra)
+ * Tìm hóa đơn trong DB theo bộ định danh
  */
-const syncInvoicesService = async (type) => {
-    console.log(`⏰ [CRON JOB] Bắt đầu tiến trình đồng bộ tự động cho chiều: ${type.toUpperCase()}`);
-    
-    try {
-        // 1. Tự động tính toán dải thời gian quét (Quét lùi lại 7 ngày gần nhất để vét dữ liệu mới phát sinh)
-        const now = new Date();
-        const pastDate = new Date();
-        pastDate.setDate(now.getDate() - 7);
+async function findInvoiceByKey(keyObj, fallbackNbmst = '', tx = prisma) {
+  const nbmst = normalizeText(keyObj?.nbmst || keyObj?.nbmsttc || fallbackNbmst);
+  const khhdon = normalizeText(keyObj?.khhdon || keyObj?.khhdontc);
+  const shdon = toNumber(keyObj?.shdon ?? keyObj?.shdontc, 0);
+  const khmshdonRaw = keyObj?.khmshdon ?? keyObj?.khmshdontc;
+  const khmshdon =
+    khmshdonRaw !== undefined && khmshdonRaw !== null && khmshdonRaw !== ''
+      ? toNumber(khmshdonRaw, 1)
+      : null;
 
-        const formatDate = (date) => {
-            const d = String(date.getDate()).padStart(2, '0');
-            const m = String(date.getMonth() + 1).padStart(2, '0');
-            const y = date.getFullYear();
-            return `${d}/${m}/${y}`;
-        };
+  if (!khhdon || !shdon) return null;
 
-        const fromDate = `${formatDate(pastDate)}T00:00:00`;
-        const toDate = `${formatDate(now)}T23:59:59`;
+  return tx.invoice.findFirst({
+    where: {
+      ...(nbmst ? { nbmst } : {}),
+      khhdon,
+      shdon,
+      ...(khmshdon !== null ? { khmshdon } : {}),
+    },
+    include: {
+      stockTransactions: true,
+    },
+  });
+}
 
-        // 2. Cấu hình tham số query và endpoint theo loại (purchase / sold)
-        const isPurchase = type === 'purchase';
-        const endpointPath = isPurchase ? 'purchase' : 'sold';
-        
-        let searchQuery = `tdlap=ge=${fromDate};tdlap=le=${toDate}`;
-        if (isPurchase) {
-            searchQuery += `;ttxly==5`; // Hóa đơn mua vào cần kèm trạng thái xử lý
-        }
+/**
+ * Dò productId theo tên chuẩn trong Product hoặc tên phụ trong ProductAlias
+ */
+async function resolveProductIdByName(rawName, tx = prisma) {
+  const cleanName = normalizeText(rawName);
+  if (!cleanName) return null;
 
-        const queryParams = { 
-            sort: 'tdlap:desc', 
-            size: 50, // Lấy batch 50 hóa đơn mỗi lần quét tự động
-            search: searchQuery 
-        };
+  const product = await tx.product.findFirst({
+    where: {
+      name: {
+        equals: cleanName,
+        mode: 'insensitive',
+      },
+    },
+    select: { id: true, name: true },
+  });
+  if (product) return { id: product.id, name: product.name, matchedBy: 'Product' };
 
-        const queryString = qs.stringify(queryParams, { encode: false });
-        const targetUrl = `https://hoadondientu.gdt.gov.vn/api/query/invoices/${endpointPath}?${queryString}`;
+  const alias = await tx.productAlias.findFirst({
+    where: {
+      name: {
+        equals: cleanName,
+        mode: 'insensitive',
+      },
+    },
+    select: {
+      productId: true,
+      product: { select: { name: true } },
+    },
+  });
+  if (alias) {
+    return {
+      id: alias.productId,
+      name: alias.product?.name || cleanName,
+      matchedBy: 'ProductAlias',
+    };
+  }
 
-        // 3. Thông tin xác thực (Token & Cookie hệ thống)
-        // Lưu ý: Token có hạn, nếu token chết cần cơ chế tự động refresh token ở bước này
-        const bearerToken = 'eyJhbGciOiJIUzUxMiJ9.eyJzdWIiOiIzMjAwNzU4MTE3IiwidHlwZSI6MiwiZXhwIjoxNzkzMzcyNjk1LCJpYXQiOjE3OTMyODYyOTV9.y04VM9WymA96lAi_ma5AbhhiEIl4yB1Pj63C8rnpY72yKIwXeU2rNTLJ3y7BBeqfPZolnlGHfN7EEaZBAmMM1A';
+  return null;
+}
 
-        const cookieString = [
-            '_ga=GA1.3.509527361.1785485458',
-            '_ga_F9DJVRC3NS=GS2.3.s1785485459$o1$g0$t1785485459$j60$l0$h0',
-            'df9a7b9f11f13b2b359e1a94557637ae=d7dd004345b5be097652dbfc7a9fd6c5',
-            'f5avraaaaaaaaaaaaaaaa_session_=OFCLEAGHIPGNHMDGDMPDALEAPDIGKAHMECMFDHIGFOMFBDMOBHJOIIHIBHCFOLNEOICDEMBHJAFGBIFNGOEADLOLDGMFMDMFHLDFFLHFILBCFDHJACBFIPBKPEGAKDDI',
-            'd1efc622449bf821db4b4d84c82eafa1=7f52e247f66483f07a6431a087779c4a',
-            'e1a565439633aacdd764ec3e73b3cc09=c4268cd5943d3844895946d4c89749bf',
-            'JSESSIONID=EE7186A2B0AFCE64AE6BFAF86D371046',
-            'TS0114b13e=011c0ae740959ec8427b0f2d2923662c0db21e5567f9bec84524896045f9db3756b2cde4ed12ff3bfd4d430e881f63567ef30cd03a23c38f53e366ea4e23b29b7065c49059eb49a81c4c1fa48922bdd01921f5781eed732545caf7f2064706a77aaa19bd5e9470964f1807d035ed67f64133275fce1e16ed50ffd15a0f73f75b822c520c523e47685f4a2aa976bee9a7ea968fcbf0',
-            `jwt=${bearerToken}`
-        ].join('; ');
+/**
+ * Điều chỉnh tồn kho trực tiếp cho 1 sản phẩm theo delta nhập / xuất
+ * sign = +1 (áp dụng giao dịch) hoặc -1 (hoàn tác giao dịch)
+ */
+async function applyStockDeltaForProduct(productId, txType, quantity, sign = 1, logs = [], tx = prisma) {
+  if (!productId) return;
+  const qty = toNumber(quantity, 0);
+  if (qty === 0) return;
 
-        const baseHeaders = {
-            'authority': 'hoadondientu.gdt.gov.vn',
-            'accept': 'application/json, text/plain, */*',
-            'accept-language': 'vi',
-            'authorization': `Bearer ${bearerToken}`,
-            'cookie': cookieString,
-            'end-point': '/tra-cuu/tra-cuu-hoa-don',
-            'request-id': uuidv4(),
-            'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36',
-            'referer': 'https://hoadondientu.gdt.gov.vn/tra-cuu/tra-cuu-hoa-don',
-            'sec-ch-ua': '"Google Chrome";v="155", "Chromium";v="155", "Not(A:Brand";v="24"',
-            'sec-ch-ua-mobile': '?0',
-            'sec-ch-ua-platform': '"macOS"',
-            'sec-fetch-dest': 'empty',
-            'sec-fetch-mode': 'cors',
-            'sec-fetch-site': 'same-origin'
-        };
+  const product = await tx.product.findUnique({
+    where: { id: productId },
+    select: {
+      id: true,
+      name: true,
+      isBundle: true,
+      stockBalance: true,
+      components: {
+        select: {
+          componentId: true,
+          quantity: true,
+          component: { select: { name: true, stockBalance: true } },
+        },
+      },
+    },
+  });
+  if (!product) return;
 
-        // 4. Gọi API lấy danh sách hóa đơn từ GDT
-        const gdtResponse = await axios.get(targetUrl, {
-            headers: {
-                ...baseHeaders,
-                'action': isPurchase ? 'Tìm kiếm (hóa đơn mua vào)' : 'Tìm kiếm (hóa đơn bán ra)'
-            }
+  const actionText = sign > 0 ? 'Áp dụng' : 'Hoàn tác';
+
+  if (txType === 'INBOUND') {
+    const delta = sign * qty;
+    const updated = await tx.product.update({
+      where: { id: product.id },
+      data: {
+        totalImported: { increment: delta },
+        stockBalance: { increment: delta },
+      },
+      select: { name: true, stockBalance: true },
+    });
+    logs.push(
+      `   ↳ [${actionText} NHẬP] "${updated.name}": import ${delta >= 0 ? `+${delta}` : delta}, tồn kho ${delta >= 0 ? `+${delta}` : delta} -> hiện tại: ${updated.stockBalance}`
+    );
+  } else if (txType === 'OUTBOUND') {
+    if (product.isBundle && Array.isArray(product.components) && product.components.length > 0) {
+      logs.push(`   ↳ [${actionText} XUẤT COMBO] "${product.name}" x${qty} (bung linh kiện):`);
+      for (const comp of product.components) {
+        const compQty = qty * toNumber(comp.quantity, 1);
+        const expDelta = sign * compQty;
+        const balDelta = -expDelta;
+        const updatedComp = await tx.product.update({
+          where: { id: comp.componentId },
+          data: {
+            totalExported: { increment: expDelta },
+            stockBalance: { increment: balDelta },
+          },
+          select: { name: true, stockBalance: true },
         });
-
-        const responseData = gdtResponse.data;
-        const invoicesList = responseData?.datas || [];
-
-        if (invoicesList.length === 0) {
-            console.log(`ℹ️ [CRON] Không có hóa đơn ${type} mới nào trong khoảng thời gian này.`);
-            return;
-        }
-
-        let insertedCount = 0;
-        let skippedCount = 0;
-
-        // 5. Duyệt và lưu vào Database
-        for (const item of invoicesList) {
-            const nbmst = item.nbmst;
-            const khmshdon = Number(item.khmshdon || 1);
-            const khhdon = item.khhdon;
-            const shdon = Number(item.shdon);
-
-            // Kiểm tra trùng lặp
-            const existingInvoice = await prisma.invoice.findFirst({
-                where: { nbmst, khmshdon, khhdon, shdon }
-            });
-
-            if (existingInvoice) {
-                skippedCount++;
-                continue; // Đã có rồi thì bỏ qua
-            }
-
-            // Gọi API lấy chi tiết sản phẩm của hóa đơn
-            const detailQueryParams = { nbmst, khhdon, shdon, khmshdon };
-            const detailQueryString = qs.stringify(detailQueryParams, { encode: false });
-            const detailUrl = `https://hoadondientu.gdt.gov.vn/api/query/invoices/detail?${detailQueryString}`;
-
-            const detailResponse = await axios.get(detailUrl, {
-                headers: {
-                    ...baseHeaders,
-                    'action': isPurchase ? 'Xem hóa đơn (hóa đơn mua vào)' : 'Xem hóa đơn (hóa đơn bán ra)'
-                }
-            });
-
-            const detailData = detailResponse.data || {};
-            const itemsList = detailData.hdhhdvu || detailData.items || [];
-            const invoiceTypeEnum = isPurchase ? 'INBOUND' : 'OUTBOUND';
-
-            // Lưu vào DB bằng Prisma Transaction
-            await prisma.$transaction(async (tx) => {
-                const newInvoice = await tx.invoice.create({
-                    data: {
-                        type: invoiceTypeEnum,
-                        nbmst: item.nbmst || '',
-                        nbten: item.nbten || '',
-                        nmmst: item.nmmst || '',
-                        nmten: item.nmten || '',
-                        khmshdon,
-                        khhdon,
-                        shdon,
-                        hdon: item.hdon || '01',
-                        thdon: item.thdon || 'Hóa đơn giá trị gia tăng',
-                        tthai: Number(item.tthai || 1),
-                        cqt: item.cqt || null,
-                        hsgcma: item.hsgcma || null,
-                        mhdon: item.mhdon || null,
-                        ncma: item.ncma ? new Date(item.ncma) : null,
-                        nky: item.nky ? new Date(item.nky) : null,
-                        tdlap: item.tdlap ? new Date(item.tdlap) : new Date(),
-                        dvtte: item.dvtte || 'VND',
-                        tgtcthue: Number(item.tgtcthue || 0),
-                        tgtthue: Number(item.tgtthue || 0),
-                        tgtttbso: Number(item.tgtttbso || 0),
-                        tgtttbchu: item.tgtttbchu || null,
-                        thtttoan: item.thtttoan || null,
-                    }
-                });
-
-                if (Array.isArray(itemsList) && itemsList.length > 0) {
-                    let sttCounter = 1;
-                    for (const detail of itemsList) {
-                        await tx.invoiceDetail.create({
-                            data: {
-                                invoiceId: newInvoice.id,
-                                stt: Number(detail.stt || sttCounter++),
-                                ten: detail.ten || 'Hàng hóa / Dịch vụ',
-                                dvtinh: detail.dvtinh || null,
-                                sluong: Number(detail.sluong || 0),
-                                dgia: Number(detail.dgia || 0),
-                                thtien: Number(detail.thtien || 0),
-                                tsuat: Number(detail.tsuat || 0),
-                                ltsuat: detail.ltsuat || null,
-                                stckhau: detail.stckhau ? Number(detail.stckhau) : null
-                            }
-                        });
-
-                        await tx.stockTransaction.create({
-                            data: {
-                                invoiceId: newInvoice.id,
-                                type: invoiceTypeEnum, // INBOUND (Nhập kho) hoặc OUTBOUND (Xuất kho)
-                                productName: detail.ten || 'Hàng hóa',
-                                unit: detail.dvtinh || null,
-                                quantity: Number(detail.sluong || 0),
-                                unitPrice: Number(detail.dgia || 0),
-                                totalAmount: Number(detail.thtien || 0),
-                                transactionDate: item.tdlap ? new Date(item.tdlap) : new Date(),
-                            }
-                        });
-                    }
-                }
-            });
-
-            insertedCount++;
-        }
-
-        console.log(`✅ [CRON] Đồng bộ ${type} hoàn tất. Thêm mới: ${insertedCount}, Bỏ qua (đã có): ${skippedCount}`);
-
-    } catch (error) {
-        console.error(`❌ [CRON] Lỗi đồng bộ tự động ${type}:`, error.response?.data || error.message);
+        logs.push(
+          `      • Linh kiện "${updatedComp.name}" (x${toNumber(comp.quantity, 1)}/bộ): export ${expDelta >= 0 ? `+${expDelta}` : expDelta}, tồn kho ${balDelta >= 0 ? `+${balDelta}` : balDelta} -> hiện tại: ${updatedComp.stockBalance}`
+        );
+      }
+    } else {
+      const expDelta = sign * qty;
+      const balDelta = -expDelta;
+      const updated = await tx.product.update({
+        where: { id: product.id },
+        data: {
+          totalExported: { increment: expDelta },
+          stockBalance: { increment: balDelta },
+        },
+        select: { name: true, stockBalance: true },
+      });
+      logs.push(
+        `   ↳ [${actionText} XUẤT] "${updated.name}": export ${expDelta >= 0 ? `+${expDelta}` : expDelta}, tồn kho ${balDelta >= 0 ? `+${balDelta}` : balDelta} -> hiện tại: ${updated.stockBalance}`
+      );
     }
-};
+  }
+}
 
 /**
- * Hàm khởi tạo và đăng ký lịch chạy tự động bằng node-cron
+ * Hoàn tác toàn bộ tác động tồn kho của các StockTransaction hiện có của 1 hóa đơn, rồi xóa chúng
  */
-const initCronJobs = () => {
-    // 1. Lịch chạy Hóa đơn mua vào (Purchase): Chạy lúc 1:30 sáng mỗi ngày
-    cron.schedule('30 1 * * *', async () => {
-        await syncInvoicesService('purchase');
+async function revertAndClearInvoiceStockTransactions(invoiceId, logs = [], tx = prisma) {
+  const existingTxList = await tx.stockTransaction.findMany({
+    where: { invoiceId },
+  });
+
+  if (existingTxList.length === 0) return;
+
+  for (const sTx of existingTxList) {
+    if (sTx.productId) {
+      await applyStockDeltaForProduct(sTx.productId, sTx.type, sTx.quantity, -1, logs, tx);
+    }
+  }
+
+  const deleted = await tx.stockTransaction.deleteMany({ where: { invoiceId } });
+  if (deleted.count > 0) {
+    logs.push(`   ↳ Đã xóa ${deleted.count} giao dịch kho cũ của hóa đơn.`);
+  }
+}
+
+/**
+ * Bước 1: Tạo hoặc cập nhật bản ghi Invoice & nối quan hệ hóa đơn liên quan
+ */
+async function upsertInvoiceRecord(rawInvoice, type, isSco = false, logs = [], tx = prisma) {
+  const invoiceType = type === 'sold' ? 'OUTBOUND' : 'INBOUND';
+  const khmshdon = toNumber(rawInvoice.khmshdon, 1);
+  const khhdon = normalizeText(rawInvoice.khhdon);
+  const shdon = toNumber(rawInvoice.shdon, 0);
+  const nbmst = normalizeText(rawInvoice.nbmst);
+  const tthai = toNumber(rawInvoice.tthai, INVOICE_STATUS.NEW);
+
+  let relatedInvoiceId = null;
+  let relTargetInfo = null;
+  if (rawInvoice.relShdon && rawInvoice.relKhhdon) {
+    relTargetInfo = await findInvoiceByKey(
+      {
+        nbmst: rawInvoice.relNbmst || nbmst,
+        khhdon: rawInvoice.relKhhdon,
+        shdon: rawInvoice.relShdon,
+        khmshdon: rawInvoice.relKhmshdon,
+      },
+      nbmst,
+      tx
+    );
+    if (relTargetInfo) {
+      relatedInvoiceId = relTargetInfo.id;
+    }
+  }
+
+  const payload = {
+    type: invoiceType,
+    isSco: Boolean(isSco),
+    nbmst,
+    nbten: normalizeText(rawInvoice.nbten),
+    nbdchi: rawInvoice.nbdchi || null,
+    nbstkhoan: rawInvoice.nbstkhoan || null,
+    nbtnhang: rawInvoice.nbtnhang || null,
+    nbsdthoai: rawInvoice.nbsdthoai || null,
+    nbdctdtu: rawInvoice.nbdctdtu || null,
+    nmmst: normalizeText(rawInvoice.nmmst),
+    nmten: normalizeText(rawInvoice.nmten),
+    nmdchi: rawInvoice.nmdchi || null,
+    nmsdthoai: rawInvoice.nmsdthoai || null,
+    nmdctdtu: rawInvoice.nmdctdtu || null,
+    khmshdon,
+    khhdon,
+    shdon,
+    hdon: rawInvoice.hdon || '01',
+    thdon: rawInvoice.thdon || 'Hóa đơn giá trị gia tăng',
+    tthai,
+    relNbmst: rawInvoice.relNbmst || null,
+    relKhmshdon: rawInvoice.relKhmshdon != null ? toNumber(rawInvoice.relKhmshdon, null) : null,
+    relKhhdon: rawInvoice.relKhhdon || null,
+    relShdon: rawInvoice.relShdon != null ? toNumber(rawInvoice.relShdon, null) : null,
+    cqt: rawInvoice.cqt || null,
+    hsgoc: rawInvoice.hsgoc || null,
+    hsgcma: rawInvoice.hsgcma || null,
+    mhdon: rawInvoice.mhdon || null,
+    ncma: rawInvoice.ncma ? new Date(rawInvoice.ncma) : null,
+    nky: rawInvoice.nky ? new Date(rawInvoice.nky) : null,
+    tdlap: rawInvoice.tdlap ? new Date(rawInvoice.tdlap) : new Date(),
+    dvtte: rawInvoice.dvtte || 'VND',
+    tgtcthue: toNumber(rawInvoice.tgtcthue, 0),
+    tgtthue: toNumber(rawInvoice.tgtthue, 0),
+    tgtttbso: toNumber(rawInvoice.tgtttbso, 0),
+    tgtttbchu: rawInvoice.tgtttbchu || null,
+    thtttoan: rawInvoice.thtttoan || null,
+    ...(relatedInvoiceId ? { relatedInvoiceId } : {}),
+  };
+
+  const existing = await tx.invoice.findFirst({
+    where: { nbmst, khhdon, shdon, khmshdon },
+  });
+
+  let savedInvoice;
+  if (existing) {
+    const oldTthai = toNumber(existing.tthai, -1);
+    savedInvoice = await tx.invoice.update({
+      where: { id: existing.id },
+      data: {
+        ...payload,
+        relatedInvoiceId: relatedInvoiceId || existing.relatedInvoiceId,
+      },
+    });
+    if (oldTthai !== tthai) {
+      logs.push(
+        `   ↳ Cập nhật HĐ #${shdon} (${khhdon}): trạng thái ${statusLabel(oldTthai)} -> ${statusLabel(tthai)}`
+      );
+    } else {
+      logs.push(`   ↳ Cập nhật thông tin HĐ #${shdon} (${khhdon}) [${statusLabel(tthai)}]`);
+    }
+  } else {
+    savedInvoice = await tx.invoice.create({
+      data: payload,
+    });
+    logs.push(
+      `   ↳ Tạo mới HĐ #${shdon} (${khhdon}) | Loại: ${invoiceType}${isSco ? ' (SCO)' : ''} | ${statusLabel(tthai)}`
+    );
+  }
+
+  if (relTargetInfo) {
+    logs.push(
+      `   ↳ Nối liên kết HĐ #${shdon} (${khhdon}) -> HĐ liên quan #${relTargetInfo.shdon} (${relTargetInfo.khhdon})`
+    );
+  }
+
+  const backLinked = await tx.invoice.updateMany({
+    where: {
+      relatedInvoiceId: null,
+      relKhhdon: khhdon,
+      relShdon: shdon,
+      relKhmshdon: khmshdon,
+    },
+    data: {
+      relatedInvoiceId: savedInvoice.id,
+    },
+  });
+  if (backLinked.count > 0) {
+    logs.push(
+      `   ↳ Nối ngược ${backLinked.count} hóa đơn con trước đó trỏ tới HĐ #${shdon} (${khhdon})`
+    );
+  }
+
+  return savedInvoice;
+}
+
+/**
+ * Bước 2: Đồng bộ InvoiceDetail, tự tạo Product mới khi INBOUND,
+ * hoàn tác tồn kho cũ rồi điều chỉnh tăng/giảm trực tiếp theo trạng thái [1, 2, 3]
+ */
+async function syncInvoiceDetailsAndAdjustStock(invoice, detailItems, logs = [], tx = prisma) {
+  await revertAndClearInvoiceStockTransactions(invoice.id, logs, tx);
+  await tx.invoiceDetail.deleteMany({ where: { invoiceId: invoice.id } });
+
+  const items = Array.isArray(detailItems) ? detailItems : [];
+  const isActiveForStock = ACTIVE_STOCK_TTHAI.includes(toNumber(invoice.tthai, 0));
+
+  if (!isActiveForStock) {
+    logs.push(
+      `   ↳ HĐ #${invoice.shdon} có trạng thái [${statusLabel(invoice.tthai)}] -> KHÔNG tính tồn kho.`
+    );
+  }
+
+  for (const item of items) {
+    const productName = normalizeText(item.ten) || 'Hàng hóa không tên';
+    const unitVal = normalizeText(item.dvtinh) || null;
+    const quantity = toNumber(item.sluong, 0);
+    const unitPrice = toNumber(item.dgia, 0);
+    const totalAmount = toNumber(item.thtien, 0);
+
+    let matched = await resolveProductIdByName(productName, tx);
+    let matchedProductId = matched ? matched.id : null;
+
+    if (!matchedProductId && invoice.type === 'INBOUND') {
+      const createdProduct = await tx.product.create({
+        data: {
+          name: productName,
+          unit: unitVal,
+          totalImported: 0,
+          totalExported: 0,
+          stockBalance: 0,
+        },
+      });
+      matchedProductId = createdProduct.id;
+      matched = { id: createdProduct.id, name: createdProduct.name, matchedBy: 'Tạo mới INBOUND' };
+      logs.push(`   ↳ [Tạo Product mới] "${productName}" (ĐVT: ${unitVal || 'không có'})`);
+    }
+
+    await tx.invoiceDetail.create({
+      data: {
+        invoiceId: invoice.id,
+        stt: toNumber(item.stt, 1),
+        ten: productName,
+        dvtinh: unitVal,
+        sluong: quantity,
+        dgia: unitPrice,
+        thtien: totalAmount,
+        tsuat: toNumber(item.tsuat, 0),
+        ltsuat: item.ltsuat || String(item.tsuat ?? 0),
+        stckhau: toNumber(item.stckhau, 0),
+      },
     });
 
-    // 2. Lịch chạy Hóa đơn bán ra (Sold): Chạy lúc 2:00 sáng mỗi ngày
-    cron.schedule('0 2 * * *', async () => {
-        await syncInvoicesService('sold');
+    if (isActiveForStock) {
+      await tx.stockTransaction.create({
+        data: {
+          invoiceId: invoice.id,
+          productId: matchedProductId,
+          type: invoice.type,
+          productName,
+          unit: unitVal,
+          quantity,
+          unitPrice,
+          totalAmount,
+          transactionDate: invoice.tdlap,
+        },
+      });
+
+      if (matchedProductId) {
+        logs.push(
+          `   ↳ Tạo giao dịch kho [${invoice.type}] "${productName}" SL=${quantity} (khớp qua ${matched.matchedBy}: "${matched.name}")`
+        );
+        await applyStockDeltaForProduct(matchedProductId, invoice.type, quantity, +1, logs, tx);
+      } else {
+        logs.push(
+          `   ↳ Tạo giao dịch kho [${invoice.type}] "${productName}" SL=${quantity} -> CHƯA CÓ MÃ HÀNG (productId = null)`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Bước 3: Xử lý khi có hóa đơn thay thế (tthai = 2) & đồng bộ trạng thái/liên kết hai chiều
+ */
+async function handleReplacementAndRelations(invoice, rawInvoice, relList, logs = [], tx = prisma) {
+  if (
+    toNumber(invoice.tthai, 0) === INVOICE_STATUS.REPLACED_BY &&
+    rawInvoice.relShdon &&
+    rawInvoice.relKhhdon
+  ) {
+    const targetInvoice = await findInvoiceByKey(
+      {
+        nbmst: rawInvoice.relNbmst || invoice.nbmst,
+        khhdon: rawInvoice.relKhhdon,
+        shdon: rawInvoice.relShdon,
+        khmshdon: rawInvoice.relKhmshdon,
+      },
+      invoice.nbmst,
+      tx
+    );
+
+    if (targetInvoice) {
+      await tx.invoice.update({
+        where: { id: invoice.id },
+        data: { relatedInvoiceId: targetInvoice.id },
+      });
+
+      const oldTargetTthai = toNumber(targetInvoice.tthai, 0);
+      if (
+        ![INVOICE_STATUS.BEEN_REPLACED, INVOICE_STATUS.CANCELLED].includes(oldTargetTthai)
+      ) {
+        await tx.invoice.update({
+          where: { id: targetInvoice.id },
+          data: { tthai: INVOICE_STATUS.BEEN_REPLACED },
+        });
+        logs.push(
+          `   ↳ HĐ gốc #${targetInvoice.shdon} (${targetInvoice.khhdon}) chuyển ${statusLabel(oldTargetTthai)} -> ${statusLabel(INVOICE_STATUS.BEEN_REPLACED)} do bị thay thế bởi HĐ #${invoice.shdon}`
+        );
+      }
+
+      await revertAndClearInvoiceStockTransactions(targetInvoice.id, logs, tx);
+    }
+  }
+
+  if (Array.isArray(relList) && relList.length > 0) {
+    for (const relItem of relList) {
+      const foundRel = await findInvoiceByKey(relItem, invoice.nbmst, tx);
+      if (!foundRel) continue;
+
+      const relTthai = toNumber(relItem.tthai, NaN);
+      const oldRelTthai = toNumber(foundRel.tthai, -1);
+
+      if (!Number.isNaN(relTthai) && relTthai !== oldRelTthai) {
+        await tx.invoice.update({
+          where: { id: foundRel.id },
+          data: {
+            tthai: relTthai,
+            relatedInvoiceId: foundRel.relatedInvoiceId || invoice.id,
+          },
+        });
+        logs.push(
+          `   ↳ [Liên quan 2 chiều] HĐ #${foundRel.shdon} (${foundRel.khhdon}): ${statusLabel(oldRelTthai)} -> ${statusLabel(relTthai)}`
+        );
+
+        if (!ACTIVE_STOCK_TTHAI.includes(relTthai)) {
+          await revertAndClearInvoiceStockTransactions(foundRel.id, logs, tx);
+        }
+      } else if (!foundRel.relatedInvoiceId && foundRel.id !== invoice.id) {
+        await tx.invoice.update({
+          where: { id: foundRel.id },
+          data: { relatedInvoiceId: invoice.id },
+        });
+        logs.push(
+          `   ↳ [Liên quan 2 chiều] Đã nối liên kết giữa HĐ #${invoice.shdon} và HĐ #${foundRel.shdon} (${foundRel.khhdon})`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Bước 4: Tự động liên kết lại các StockTransaction đang có productId = null
+ */
+async function relinkUnmatchedStockTransactions(tx = prisma) {
+  const unmatchedList = await tx.stockTransaction.findMany({
+    where: {
+      productId: null,
+      invoice: {
+        tthai: { in: ACTIVE_STOCK_TTHAI },
+      },
+    },
+    include: {
+      invoice: { select: { shdon: true, khhdon: true } },
+    },
+  });
+
+  const relinkLogs = [];
+
+  for (const sTx of unmatchedList) {
+    const matched = await resolveProductIdByName(sTx.productName, tx);
+    if (!matched) continue;
+
+    await tx.stockTransaction.update({
+      where: { id: sTx.id },
+      data: { productId: matched.id },
     });
 
-    console.log('🚀 Hệ thống Cron Job tự động đồng bộ hóa đơn Tổng cục Thuế đã khởi động thành công.');
-};
+    relinkLogs.push(
+      `🔗 [Relink thành công] HĐ #${sTx.invoice?.shdon || ''} (${sTx.invoice?.khhdon || ''}) | "${sTx.productName}" [${sTx.type}] SL=${sTx.quantity} -> nối với "${matched.name}" (${matched.matchedBy})`
+    );
+    await applyStockDeltaForProduct(matched.id, sTx.type, sTx.quantity, +1, relinkLogs, tx);
+  }
 
-module.exports = { initCronJobs, syncInvoicesService };
+  return relinkLogs;
+}
+
+/**
+ * Xử lý 1 lô hóa đơn từ TaxService và điều chỉnh tồn kho trực tiếp theo từng hóa đơn
+ */
+async function processInvoiceBatch(invoices, type, isSco = false, summary) {
+  if (!Array.isArray(invoices) || invoices.length === 0) return;
+
+  for (const rawInvoice of invoices) {
+    const incomingTthai = toNumber(rawInvoice.tthai, INVOICE_STATUS.NEW);
+    const existing = await prisma.invoice.findFirst({
+      where: {
+        nbmst: normalizeText(rawInvoice.nbmst),
+        khhdon: normalizeText(rawInvoice.khhdon),
+        shdon: toNumber(rawInvoice.shdon, 0),
+        khmshdon: toNumber(rawInvoice.khmshdon, 1),
+      },
+      select: { id: true, tthai: true },
+    });
+
+    const isReplacement = incomingTthai === INVOICE_STATUS.REPLACED_BY;
+    if (existing && toNumber(existing.tthai, -1) === incomingTthai && !isReplacement && !rawInvoice.relShdon) {
+      console.log(`- Bỏ qua HĐ #${rawInvoice.shdon} (${rawInvoice.khhdon}) không đổi trạng thái [${statusLabel(incomingTthai)}]`);
+      continue;
+    }
+
+    await taxService.sleep(1500);
+
+    const detailType = isSco ? 'sco' : type === 'sold' ? 'sold' : 'purchase';
+    const detailData = await taxService.getInvoiceDetail(
+      rawInvoice.nbmst,
+      rawInvoice.khhdon,
+      rawInvoice.shdon,
+      rawInvoice.khmshdon,
+      detailType
+    );
+
+    const relList = isSco
+      ? await taxService.getScoRelativeInvoices(
+          rawInvoice.nbmst,
+          rawInvoice.khmshdon,
+          rawInvoice.khhdon,
+          rawInvoice.shdon
+        )
+      : await taxService.getRelativeInvoices(
+          rawInvoice.nbmst,
+          rawInvoice.khmshdon,
+          rawInvoice.khhdon,
+          rawInvoice.shdon,
+          detailType
+        );
+
+    const invoiceLogs = [];
+    await prisma.$transaction(async (tx) => {
+      const invoice = await upsertInvoiceRecord(rawInvoice, type, isSco, invoiceLogs, tx);
+      await syncInvoiceDetailsAndAdjustStock(invoice, detailData?.hdhhdvu, invoiceLogs, tx);
+      await handleReplacementAndRelations(invoice, rawInvoice, relList, invoiceLogs, tx);
+    });
+
+    summary.processedInvoices += 1;
+    if (!existing) summary.createdInvoices += 1;
+    else summary.updatedInvoices += 1;
+
+    console.log(`\n✨ THAY ĐỔI TỪ HĐ #${rawInvoice.shdon} (${rawInvoice.khhdon}) [${type.toUpperCase()}${isSco ? '/SCO' : ''}]:`);
+    for (const line of invoiceLogs) {
+      console.log(line);
+      summary.allChanges.push(line);
+    }
+  }
+}
+
+async function syncAllInvoices() {
+  const startTime = new Date();
+  console.log(`\n============================================================`);
+  console.log(`🚀 BẮT ĐẦU ĐỒNG BỘ HÓA ĐƠN & TỒN KHO LÚC [${formatVnTime(startTime)}]`);
+  console.log(`============================================================`);
+
+  const summary = {
+    processedInvoices: 0,
+    createdInvoices: 0,
+    updatedInvoices: 0,
+    relinkedCount: 0,
+    allChanges: [],
+  };
+
+  const now = new Date();
+  const fromDay = new Date();
+  fromDay.setDate(now.getDate() - 2);
+
+  // 1. Hóa đơn mua vào trước
+  const purchaseRes = await taxService.getPurchaseInvoices(fromDay, now);
+  if (purchaseRes.success) {
+    await processInvoiceBatch(purchaseRes.data, 'purchase', false, summary);
+  }
+
+  await taxService.sleep(5000);
+
+  // 2. Hóa đơn máy tính tiền mua vào
+  const scoRes = await taxService.getPurchaseFromCashRegister(fromDay, now);
+  if (scoRes.success) {
+    await processInvoiceBatch(scoRes.data, 'purchase', true, summary);
+  }
+
+  await taxService.sleep(5000);
+
+  // 3. Hóa đơn bán ra sau cùng
+  const soldRes = await taxService.getSoldInvoices(fromDay, now);
+  if (soldRes.success) {
+    await processInvoiceBatch(soldRes.data, 'sold', false, summary);
+  }
+
+  // 4. Liên kết lại các giao dịch kho đang bị productId = null nếu đã khớp mã
+  const relinkLogs = await prisma.$transaction(async (tx) => {
+    return relinkUnmatchedStockTransactions(tx);
+  });
+
+  if (relinkLogs.length > 0) {
+    console.log(`\n🔗 CÁC GIAO DỊCH ĐƯỢC LIÊN KẾT LẠI MÃ HÀNG:`);
+    for (const rLine of relinkLogs) {
+      console.log(rLine);
+      summary.allChanges.push(rLine);
+    }
+    summary.relinkedCount = relinkLogs.length;
+  }
+
+  const endTime = new Date();
+  console.log(`\n------------------------------------------------------------`);
+  console.log(`📋 TỔNG KẾT PHIÊN ĐỒNG BỘ [${formatVnTime(endTime)}]:`);
+  console.log(`   - Tổng HĐ có thay đổi được xử lý: ${summary.processedInvoices} (Tạo mới: ${summary.createdInvoices}, Cập nhật: ${summary.updatedInvoices})`);
+  console.log(`   - Giao dịch cũ được nối lại mã hàng: ${summary.relinkedCount}`);
+  console.log(`   - Tổng số dòng biến động chi tiết: ${summary.allChanges.length}`);
+  if (summary.allChanges.length === 0) {
+    console.log(`   - Không có thay đổi hóa đơn hoặc tồn kho nào trong đợt quét này.`);
+  }
+  console.log(`------------------------------------------------------------\n`);
+}
+
+async function runCronTask() {
+  if (isJobRunning) {
+    console.log(`⚠️ [${formatVnTime()}] Job đồng bộ hóa đơn đang chạy, bỏ qua lượt kích hoạt mới để tránh trùng lặp.`);
+    return;
+  }
+
+  isJobRunning = true;
+  try {
+    await syncAllInvoices();
+  } catch (error) {
+    console.error(`❌ [${formatVnTime()}] Lỗi trong quá trình chạy cronjob đồng bộ hóa đơn:`, error);
+  } finally {
+    isJobRunning = false;
+  }
+}
+
+// Lập lịch chạy đúng 00:00:00 (12h đêm) hằng ngày theo giờ Việt Nam
+cron.schedule('0 0 * * *', () => {
+  runCronTask();
+}, {
+  scheduled: true,
+  timezone: TIMEZONE,
+});
+
+console.log(`⏰ Cronjob đồng bộ hóa đơn đã khởi động! Lịch chạy: 00:00:00 hằng ngày (${TIMEZONE}).`);
+
+// Chạy ngay 1 lần khi khởi động tiến trình (nếu muốn chỉ đợi đúng 12h đêm mới chạy thì comment dòng dưới)
+runCronTask();

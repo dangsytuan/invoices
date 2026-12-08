@@ -26,7 +26,7 @@ class TaxService {
       console.log('🔄 Token không tồn tại hoặc đã hết hạn. Bắt đầu luồng đăng nhập mới...');
 
       const username = '3200758117';
-      const password = '1234567@Abc';
+      const password = '1234567@Abcd';
       this.login(username, password);
     }
   }

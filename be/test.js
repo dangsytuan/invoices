@@ -1302,7 +1302,7 @@ async function processInboundUnlinkedStockTransactions() {
     // await recalculateStockBalance();
     // await UpdateRelationInvoices();
 
-    // await inventory();
+    await inventory();
 
     // await getNewInvoices();
     // await inventory();
